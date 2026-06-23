@@ -92,7 +92,7 @@ That's the headline finding, and it's a deliberate one: **the right answer isn't
 ## 🚀 Try it yourself
 
 ```bash
-git clone git@github.com:rs162/shipment-predictor.git
+git clone https://github.com/rgemso5/shipment-predictor.git
 cd shipment-predictor
 
 python -m venv .venv && source .venv/bin/activate
