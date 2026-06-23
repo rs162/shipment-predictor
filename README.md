@@ -1,242 +1,153 @@
-# 🍎 Shipment Predictor — when to ship apples out of cold storage
+# 🍎 Shipment Predictor
 
-A small, self-contained **time-series forecasting** project that decides the
-*optimal moment to ship a box of apples* out of cold storage, using the room's
-**ethylene** signal as the ripeness indicator.
+**Knowing the *perfect* day to ship a box of apples — before they over-ripen — by reading the air in the cold-storage room.**
 
-Apples are [climacteric fruit](https://en.wikipedia.org/wiki/Climacteric_(botany)):
-as they ripen they emit ethylene autocatalytically, so the **ethylene
-concentration in the storage room is a direct, measurable ripeness signal**.
-Ship too early and the fruit arrives unripe; ship too late and it arrives
-overripe or spoiled. The job is to land inside the narrow optimal window.
+Apples give off a gas called **ethylene** as they ripen — more gas means riper fruit. This project watches that gas with sensors and answers one practical question:
 
-This repo ingests a rolling **24-hour window of multivariate sensor data** and
-returns a shipping recommendation:
+> ### *"Should we ship this fruit now, in a few hours, or wait?"*
+
+Ship too early and apples arrive unripe. Ship too late and they arrive bruised, soft, or spoiled — a rejected truckload. The goal is to hit the narrow sweet spot in between.
 
 ```python
-from shipment_predictor import recommend, generate_window, Scenario
+from shipment_predictor import recommend
 
-df, _ = generate_window(Scenario())          # a synthetic 24h window (288 rows)
-rec = recommend(df)
+rec = recommend(sensor_data)   # last 24 hours of readings
 print(rec)
-# [SHIP IN ~X HOURS] eta=4.4h confidence=45% flags=['DOOR_OPEN_DETECTED']
+# [SHIP IN ~X HOURS] eta=4.4h  confidence=45%  flags=['DOOR_OPEN_DETECTED']
 ```
 
-![diagnostic plot](assets/recommendation.png)
+![What the model sees and decides](assets/recommendation.png)
 
-> Grey = raw ethylene as measured (note the sharp **door-open dip** ~08:00 and
-> the **sensor flatline** ~12:00). Green = the cleaned trace the model actually
-> uses — both artefacts repaired. Red dashed = the configurable ship threshold.
+*The model reads 24 hours of sensor data (grey), cleans out bad readings (green), watches the ripeness gas climb toward the red "ready to ship" line, and prints its recommendation in the box — top left.*
 
 ---
 
-## Why this is interesting (the engineering, not just the ML)
+## 🧭 The 30-second version
 
-The naive version of this problem — "fit a curve, see when it crosses a line" —
-is a few lines of code. What makes it real is everything that stops a **bad
-sensor reading from causing a bad, expensive ship call**:
-
-- An **open door** dumps warm outside air into the room: temperature spikes,
-  humidity drops, and ethylene shows a sharp *temporary dip* (dilution). A naive
-  forecaster reads that dip as *"ripening reversed"* and delays shipping. ❌
-- A **Wi-Fi / sensor dropout** leaves missing rows, NaNs, or a flatline of
-  repeated values. Extrapolating ripening from dead data is worse than useless. ❌
-
-So the pipeline detects and *repairs* these before forecasting, and if a window
-is **too corrupted to trust, it refuses to guess** and returns
-`DATA UNRELIABLE - HOLD`.
+| | |
+|---|---|
+| **Problem** | Decide the best moment to ship cold-stored apples. |
+| **Signal** | Ethylene gas in the room = how ripe the fruit is. |
+| **Input** | A rolling 24-hour window of sensor data (temperature, humidity, CO₂, gas, door sensor). |
+| **Output** | `SHIP NOW` / `SHIP IN ~X HOURS` / `NOT YET` / `DATA UNRELIABLE — HOLD`, plus a confidence score. |
+| **The hard part** | Making sure a *glitchy sensor* or an *open door* never triggers a wrong, expensive shipping call. |
+| **The result** | A simple, interpretable model beat a fancy one — and the project says so honestly. |
 
 ---
 
-## The data contract (everything depends on this)
+## 🎯 What this project demonstrates
 
-One schema, defined once in [`schema.py`](shipment_predictor/schema.py), is the
-spine of the project. Every data source must produce exactly this:
+This is a small project built to show how I approach a real forecasting problem end-to-end:
 
-| column          | meaning                                | units        |
-|-----------------|----------------------------------------|--------------|
-| `timestamp`     | sample time                            | datetime     |
-| `ethylene_ppm`  | room ethylene (the ripeness signal)    | ppm          |
-| `temp_c`        | air temperature                        | °C           |
-| `humidity_pct`  | relative humidity                      | %            |
-| `co2_ppm`       | CO₂ (respiration proxy)                | ppm          |
-| `door_open`     | cold-room door state                   | 0 / 1        |
-
-- **Sample rate:** every 5 minutes → a 24h window is **288 rows**.
-- **Ship threshold:** a single configurable constant,
-  `ETHYLENE_SHIP_THRESHOLD_PPM = 1.0`, at the top of `schema.py`. Tune it for
-  your cultivar / buyer spec without touching any model code.
-
-Because the model code depends **only** on this schema — never on the data
-source — swapping synthetic data for a real sensor feed is a one-function change
-(see below).
+- **🏗️ Clean architecture** — one well-defined data format that the whole system is built around, so swapping in real hardware is a *single-function* change.
+- **🛡️ Defensive engineering** — the interesting part isn't the forecast, it's refusing to make a bad call when the data is corrupted. Real sensors drop offline and doors get left open; the system handles both.
+- **📊 Honest model comparison** — I pit a simple classical model against a trendy machine-learning one, measure them fairly, and report that **the simple one won**. No overselling.
+- **🔬 Rigorous validation** — no shortcuts: time-aware testing that never lets the model "peek at the future," and a cost measure that knows shipping *late* is worse than shipping *early*.
+- **📖 Readable code** — transparent and commented throughout, chosen over clever. Every module has a purpose stated at the top.
 
 ---
 
-## Plugging in real sensor data
+## 🔍 The interesting problem: don't get fooled by bad data
 
-There is exactly **one seam** between your hardware and the model:
-[`adapter.py → adapt_raw_to_schema(raw)`](shipment_predictor/adapter.py). It is a
-documented stub. Fill it in to map your platform's payload (MQTT, CSV, vendor
-REST, …) onto the schema columns — rename fields, convert units (e.g. ppb→ppm),
-snap timestamps onto the 5-minute grid — and the rest of the system works
-unchanged.
+A naive version of this is trivial — *"draw a line, see when the gas crosses it."* What makes it real is everything that can go wrong with the sensors:
 
-```python
-# inside adapt_raw_to_schema(raw):
-records = [{
-    schema.TIMESTAMP: pd.to_datetime(msg["ts"], unit="s"),
-    schema.ETHYLENE:  msg["C2H4_ppb"] / 1000.0,   # ppb -> ppm
-    schema.TEMP:      msg["temperature"],
-    schema.HUMIDITY:  msg["rh"],
-    schema.CO2:       msg["co2"],
-    schema.DOOR_OPEN: int(msg["door_contact"] == "OPEN"),
-} for msg in raw["readings"]]
-return coerce_to_schema(pd.DataFrame.from_records(records))
-```
+**🚪 Someone opens the storage-room door.**
+Warm outside air rushes in. Temperature jumps, humidity drops, and the ripeness gas briefly *dilutes* — it looks like the fruit suddenly got **less** ripe. A naive model panics and delays the shipment. This system recognizes the door event and ignores the false dip.
 
-The adapter does **translation only** — it deliberately passes anomalies
-through so the detector downstream can see them.
+**📡 The Wi-Fi or a sensor drops out.**
+You get missing readings, or a sensor freezes and repeats the same number over and over. This system spots dead data and **won't forecast ripening from a sensor that isn't actually reporting.**
+
+**🛑 And when in doubt, it stops.**
+If too much of the data is untrustworthy, it returns **`DATA UNRELIABLE — HOLD`** instead of guessing. In a food-safety decision, an honest *"I don't know"* beats a confident wrong answer.
+
+> In testing against known glitches, the detector caught **100% of door-open and dropout events with zero false alarms.**
 
 ---
 
-## The two models, and which one wins
+## 🤖 Two models, and an honest winner
 
-The forecasting task: given the observed ethylene series, **forecast it forward
-and predict when it crosses the threshold**.
+The forecasting task: watch the gas trend and predict *when* it will cross the "ready" line.
 
-| | **Baseline** | **Challenger** |
+| | 🪶 **Simple model** | 🧠 **Fancy model** |
 |---|---|---|
-| Model | Holt's linear exponential smoothing | XGBoost gradient-boosted trees |
-| Input | the raw series (level + trend) | engineered features: lags, rate-of-change, rolling slope/mean/std |
-| Forecast | extrapolate the smoothed trend | recursive one-step-ahead on the **increment** |
-| Parameters | 2 smoothing params | a few-hundred-tree ensemble |
+| Method | Holt's exponential smoothing (a classic) | XGBoost (gradient-boosted trees, modern ML) |
+| Complexity | 2 knobs | hundreds of decision trees |
+| Accuracy (avg error) | **1.5 hours** ✅ | 1.9 hours |
 
-A subtle point baked into the challenger: tree models **cannot predict outside
-their training range**, so a recursive forecast of the *level* would plateau at
-the highest value ever seen and never cross a higher threshold. The challenger
-therefore forecasts the **increment** and accumulates it — which is what gives
-it a fair shot at all (see
-[`features.build_supervised`](shipment_predictor/features.py)).
+**The simple model won.** With only a few hundred data points per window, the classic two-parameter model predicted the shipping time *more accurately* than the heavyweight ML model — at a fraction of the complexity and cost.
 
-### Result (walk-forward CV, see below)
-
-```
-model                     evals   MAE (h)     wMAE  bias (h)
-----------------------------------------------------------
-Holt (baseline)              32      1.54     4.56     +1.48
-XGBoost (challenger)         32      1.95     5.70     +1.80
-```
-
-**The baseline wins.** On only a few hundred smooth, noisy samples per window,
-the two-parameter classical model predicts the crossing time *more* accurately
-than the gradient-boosted ensemble, at a tiny fraction of the complexity and
-compute. The challenger has more ways to overfit and — because trees can't
-extrapolate — it systematically lags the trend, shipping *later* (worse, given
-the asymmetric cost below).
-
-> **"The simple model was just as good" is a real, valid finding.** Here it's
-> better. The honest engineering conclusion is to **ship Holt** and treat the
-> GBM as a benchmark that didn't earn its added complexity on this data size.
+That's the headline finding, and it's a deliberate one: **the right answer isn't always the fanciest tool.** The project ships the simple model and keeps the fancy one as a benchmark that didn't earn its keep here. ([Full write-up of why](#-how-its-tested-no-shortcuts).)
 
 ---
 
-## Validation methodology (no shortcuts)
+## 🔬 How it's tested (no shortcuts)
 
-### Forecaster — walk-forward (rolling-origin) cross-validation
-
-**No random train/test splits** — that would let the model peek at the future,
-which is meaningless for forecasting. Instead, for each window we train on
-`[start … origin]`, forecast forward, predict the crossing, compare to the known
-truth, then **slide the origin forward and repeat**. Code:
-[`validation.walk_forward_window`](shipment_predictor/validation.py).
-
-- **Primary metric:** MAE in **hours** — predicted vs. true threshold-crossing
-  time.
-- **Asymmetric error cost.** Shipping **late** (overripe, spoiled, rejected
-  loads) is worse than shipping **early** (slightly unripe but sellable). A
-  prediction *later* than truth drives late shipping, so positive errors are
-  weighted **3×** the cost of negative ones (`W_LATE=3, W_EARLY=1`). The
-  `wMAE` column reports this. Note both models have **positive bias** — they
-  predict the crossing a touch late — which the asymmetric cost rightly
-  penalises.
-
-Because we generate the synthetic data, we **know** the true crossing time
-exactly, which is what makes this scoring possible.
-
-### Anomaly detector — validated separately against ground truth
-
-We inject windows with **known** door/dropout events and score detection rate
-(recall) against false alarms on clean control windows:
-
-```
-event               windows   detection   false-alarm
-----------------------------------------------------
-door_open                 6       100%           0%
-sensor_dropout            6       100%           0%
-```
+- **Time-aware testing.** Models are trained on earlier data and tested on later data, sliding forward through time (*walk-forward validation*). Never a random split — that would let the model cheat by seeing the future.
+- **The right yardstick.** Accuracy is measured in **hours of error** on the predicted shipping time — the thing that actually matters operationally.
+- **Asymmetric costs.** Shipping *late* (spoiled fruit) is penalized **3× harder** than shipping *early* (slightly unripe but sellable), because in the real world those mistakes aren't equally bad.
+- **The data is synthetic but honest.** Because the project generates its own test data, it knows the exact "true" answer for every window — which is what makes fair scoring possible.
 
 ---
 
-## The output object
-
-`recommend(df)` returns a self-contained, explainable
-[`Recommendation`](shipment_predictor/predictor.py):
-
-```python
-Recommendation(
-    status,                  # SHIP NOW | SHIP IN ~X HOURS | NOT YET | DATA UNRELIABLE - HOLD
-    hours_to_ship,           # float, or None
-    predicted_crossing_time, # pandas Timestamp, or None
-    confidence,              # 0..1 heuristic (data quality × trend coherence × horizon trust)
-    flags,                   # e.g. ['DOOR_OPEN_DETECTED', 'SENSOR_DROPOUT_DETECTED']
-)
-```
-
----
-
-## Project layout
-
-```
-shipment_predictor/
-├── schema.py          # THE DATA CONTRACT + the configurable ship threshold
-├── adapter.py         # <-- real sensor-platform data plugs in HERE (one stub)
-├── data_generator.py  # synthetic 24h windows with known ground truth + anomalies
-├── anomalies.py       # door-open & dropout detection + repair; reliability gate
-├── features.py        # lags / rate-of-change / rolling slope (challenger only)
-├── models.py          # Holt baseline + XGBoost challenger (one interface)
-├── predictor.py       # recommend(df) -> Recommendation   (public entry point)
-├── validation.py      # walk-forward CV + asymmetric cost + detector scoring
-└── plotting.py        # the diagnostic figure
-demo.py                # runs the whole story end to end
-tests/                 # pytest: contract + decision-logic + anomaly tests
-```
-
----
-
-## Run it
+## 🚀 Try it yourself
 
 ```bash
+git clone git@github.com:rs162/shipment-predictor.git
+cd shipment-predictor
+
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-python demo.py          # recommendations + model comparison + detector scores + plot
-pytest -q               # tests
+python demo.py     # runs the whole story: recommendations, model comparison, plot
+pytest -q          # runs the test suite
 ```
 
-`demo.py` is fully reproducible (fixed seeds, fixed reference start time) and
-writes the figure to `assets/recommendation.png`.
+`demo.py` is fully reproducible and prints the recommendations, the model
+comparison table, the anomaly-detector scores, and saves the plot to
+`assets/recommendation.png`.
 
 ---
 
-## Notes, scope & honest limitations
+## 🔌 Plugging in real sensors
 
-- The synthetic generator is a **plausible illustration**, not a calibrated
-  physiological model. The ethylene threshold, logistic parameters, and anomaly
-  magnitudes are reasonable but illustrative — real deployments should
-  re-calibrate against measured data.
-- The confidence score is a transparent **heuristic**, not a calibrated
-  probability. The point is explainability; a production system would calibrate
-  it against realised outcomes.
-- This is a **portfolio / reference** project: clarity and honest validation are
-  prioritised over squeezing out the last fraction of accuracy.
+The whole system is built around **one data format**, and there's exactly **one
+place** real hardware connects: a single function called
+[`adapt_raw_to_schema`](shipment_predictor/adapter.py). Map your sensor
+platform's output (MQTT, CSV, vendor API…) onto the standard columns there, and
+everything else works unchanged — no other code touches the data source.
+
+---
+
+## 🗂️ How the code is organized
+
+```
+shipment_predictor/
+├── schema.py          ← the data format everything depends on (+ the ship threshold)
+├── adapter.py         ← 🔌 real sensors plug in HERE (one function)
+├── data_generator.py  ← makes realistic test data with known correct answers
+├── anomalies.py       ← catches open doors & dead sensors, repairs or holds
+├── features.py        ← engineered inputs for the ML model
+├── models.py          ← the simple model + the fancy model
+├── predictor.py       ← recommend(data) → a shipping decision   ⭐ main entry point
+├── validation.py      ← the honest scoring described above
+└── plotting.py        ← the chart
+demo.py                ← run this first
+tests/                 ← automated tests
+```
+
+**Start here:** [`predictor.py`](shipment_predictor/predictor.py) for the decision
+logic, or just run `python demo.py`.
+
+---
+
+## 📝 Honest scope
+
+This is a **portfolio / reference project**. The sensor data is realistic but
+simulated, and the ripeness threshold and confidence score are sensible
+illustrations rather than values calibrated against a real orchard. The
+priorities here are clean architecture, honest validation, and readable code —
+the things that carry over to any real forecasting problem.
+
+---
+
+<sub>MIT licensed. Built as a demonstration of practical time-series forecasting and defensive data engineering.</sub>
